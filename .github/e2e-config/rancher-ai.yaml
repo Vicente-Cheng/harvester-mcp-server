@@ -1,0 +1,15 @@
+# Config for the E2E Rancher AI workflow (workflows/e2e-rancher-ai.yml)
+# when it tests PRs against this branch. The workflow reads this file
+# from the PR's base branch, never from the PR head, so a change here
+# applies after it merges. A workflow_dispatch input wins over a value
+# here.
+#
+# Keep the values quoted.
+
+# AI agent chart version (required).
+rancher-ai-agent-chart-version: "110.0.0+up1.1.0"
+
+# Optional; the workflow's pinned defaults apply when a key is missing.
+harvester-version: "v1.9.1"
+rancher-version: "v2.15.3"
+rancher-k3s-version: "v1.36.7+k3s1"

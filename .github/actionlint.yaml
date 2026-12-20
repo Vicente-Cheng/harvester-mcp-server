@@ -1,0 +1,9 @@
+self-hosted-runner:
+  labels:
+    - mcp-e2e
+paths:
+  .github/workflows/e2e-rancher-ai.yml:
+    ignore:
+      # actionlint 1.7.12 doesn't know the self-repository `uses: $/...`
+      # syntax yet. Drop this once it does.
+      - 'specifying action "\$/[^"]*" in invalid format'

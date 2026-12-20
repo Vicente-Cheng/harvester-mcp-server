@@ -1,0 +1,984 @@
+# Rancher AI e2e: build the harvester-mcp-server image, restore Harvester
+# from a golden image on a self-hosted harvester-dev runner, provision
+# Rancher, install the Rancher AI stack with the built image, and run the
+# harvester/tests rancher_ai robot suite.
+#
+# Security model, in short:
+# - No PR-controlled code runs on the self-hosted host. PR content reaches
+#   it only as git data, checked and extracted with git archive.
+# - The only job that runs PR code (build) is GitHub-hosted and holds no
+#   token permissions, secrets or cache.
+# - build starts right after the label and actor checks. The e2e job,
+#   the only one that touches the runner or the secrets, waits for the
+#   e2e-self-hosted environment approval and re-checks the SHA after it.
+# - Nothing goes to GitHub artifacts. Results are collected in
+#   $RUNNER_TEMP/results, uploaded to the S3 bucket in vars.S3_BUCKET if
+#   it is set, and deleted with $RUNNER_TEMP by the runner at job end.
+#
+# Trigger: a maintainer (admin or write) adds the `e2e-test` label to a
+# PR. e2e-request.yml turns that into a workflow_run event for this
+# workflow, which removes the label so a new run needs a new label.
+# workflow_dispatch on the default branch also works.
+#
+# Setup:
+# - Environment `e2e-self-hosted`: deployment branches limited to the
+#   default branch, required reviewers, "Prevent self-review" off.
+#   Secrets: AI_AGENT_CHART (`oci://...`, or `<Helm repo URL> <chart>`),
+#   optional AI_AGENT_CHART_USERNAME and AI_AGENT_CHART_PASSWORD, and
+#   OLLAMA_URL (a secret so the logs mask it).
+#   Variable: OLLAMA_MODEL.
+#   Optional Rancher settings, written to the harvester-dev config.yaml
+#   every run: secret RANCHER_PRIME_REPO (the Prime chart repo, used
+#   only when the rancher-channel input is prime; community, the
+#   default, uses DEFAULT_RANCHER_REPO), variable RANCHER_REGISTRY_MIRRORS
+#   ("registry=endpoint,..."; the rancher-registry-mirrors input wins).
+# - Per-branch config: .github/e2e-config/rancher-ai.yaml in each
+#   branch sets rancher-ai-agent-chart-version (required), and optionally
+#   harvester-version, rancher-version and rancher-k3s-version. A run
+#   reads it from the PR's base branch (its current head), or from the
+#   default branch when no PR is given, never from the PR head. A
+#   dispatch input wins over the file, and the file over the pinned
+#   defaults below.
+#   Optional results upload, to SeaweedFS, MinIO or AWS S3: variable
+#   S3_BUCKET turns it on; secrets S3_ACCESS_KEY, S3_SECRET_KEY and
+#   S3_ENDPOINT (empty for AWS); variables S3_REGION (default us-east-1)
+#   and S3_BROWSE_URL (HTTP URL of the bucket root, for summary links,
+#   e.g. http://FILER:8888/buckets/BUCKET). The runner needs the aws CLI.
+# - Runner version 2.336.0 or newer (for `uses: $/...`).
+# - A self-hosted runner with the `mcp-e2e` label.
+# - On the runner host, a dedicated harvester-dev clone at
+#   ~/harvester-dev-mcp-e2e whose origin has DEFAULT_HARVESTER_DEV_REF:
+#     task generate-config -- --prefix mcp-e2e --output ./
+#     yq -i '.rancher.enabled = true | .artifacts.proxy_enabled = true' config.yaml
+#     task download-images
+#   Keep config.yaml stable; regenerating it invalidates golden images.
+# - Optional: an executable ~/.config/mcp-e2e/firewall-check that exits
+#   0 when the CI bridge firewall rules are in place. The job warns if
+#   it's missing or fails.
+name: E2E Rancher AI
+run-name: E2E Rancher AI (${{ github.event_name }})
+
+on:
+  # zizmor: ignore[dangerous-triggers] label-gated on purpose; this workflow
+  # trusts only event metadata and re-checks the PR, label, actors and SHA
+  # through the API.
+  workflow_run:
+    workflows: ["E2E request"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      pr-number:
+        description: Test this PR (requires pr-sha). Empty tests the default branch.
+        required: false
+        type: string
+      pr-sha:
+        description: The reviewed PR head commit (40 hex characters)
+        required: false
+        type: string
+      harvester-version:
+        description: Harvester version of the golden image (empty uses the branch config or the pinned default)
+        required: false
+        type: string
+      node-count:
+        description: Node count, used only when the golden image is created
+        required: false
+        type: string
+        default: "1"
+      release-server:
+        description: Release server base URL
+        required: false
+        type: string
+        default: https://releases.rancher.com/harvester
+      release-prefix:
+        description: Release file name prefix
+        required: false
+        type: choice
+        options: [harvester, suse-virtualization]
+        default: harvester
+      harvester-dev-ref:
+        description: harvester-dev commit (empty uses the pinned default)
+        required: false
+        type: string
+      rancher-ai-agent-chart-version:
+        description: AI agent chart version (empty uses the branch config)
+        required: false
+        type: string
+      rancher-ai-agent-tag:
+        description: rancher-ai-agent image tag (empty uses the chart default)
+        required: false
+        type: string
+      rancher-ai-mcp-tag:
+        description: rancher-ai-mcp image tag (empty uses the chart default)
+        required: false
+        type: string
+      rancher-version:
+        description: Rancher version (empty uses the branch config or the pinned default)
+        required: false
+        type: string
+      rancher-k3s-version:
+        description: k3s version of the Rancher VM (empty uses the branch config or the pinned default)
+        required: false
+        type: string
+      rancher-channel:
+        description: >-
+          Rancher chart repo: community (the public repo) or prime
+          (secrets.RANCHER_PRIME_REPO)
+        required: false
+        type: choice
+        options:
+          - community
+          - prime
+        default: community
+      rancher-registry-mirrors:
+        description: >-
+          Registry mirrors for the Rancher VM's k3s, "registry=endpoint,..."
+          (empty uses vars.RANCHER_REGISTRY_MIRRORS; "none" for none)
+        required: false
+        type: string
+      tests-repo:
+        description: Robot tests repo (owner/name)
+        required: false
+        type: string
+        default: harvester/tests
+      tests-ref:
+        description: Robot tests commit (empty uses the pinned default)
+        required: false
+        type: string
+      image:
+        description: Skip the build and use this image (repo@sha256:...)
+        required: false
+        type: string
+
+permissions: {}
+
+env:
+  LABEL: e2e-test
+  STATUS_CONTEXT: e2e/rancher-ai
+  # Per-branch config, read from the base branch.
+  CONFIG_FILE: .github/e2e-config/rancher-ai.yaml
+  # Pinned defaults, used when neither an input nor the config file
+  # sets a value. The chart version has no default.
+  # TODO: bump to a harvester-dev commit that has the golden release task.
+  DEFAULT_HARVESTER_DEV_REF: 66981a463e6f34521c60e235b16b45d5a29509c6
+  DEFAULT_TESTS_REPO: harvester/tests
+  DEFAULT_TESTS_REF: e5aae54789d56490cafc2eea071021668b2d8b79
+  DEFAULT_HARVESTER_VERSION: v1.9.1
+  DEFAULT_NODE_COUNT: "1"
+  DEFAULT_RELEASE_SERVER: https://releases.rancher.com/harvester
+  DEFAULT_RANCHER_VERSION: v2.15.3
+  DEFAULT_RANCHER_K3S_VERSION: v1.36.7+k3s1
+  DEFAULT_RANCHER_CHANNEL: community
+  # The community chart repo. The prime channel uses
+  # secrets.RANCHER_PRIME_REPO.
+  DEFAULT_RANCHER_REPO: https://releases.rancher.com/server-charts/latest
+  DEFAULT_RELEASE_PREFIX: harvester
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  resolve:
+    name: Resolve request
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read # the base branch config file
+      pull-requests: write # read the PR, remove the label
+      statuses: write
+    outputs:
+      proceed: ${{ steps.resolve.outputs.proceed }}
+      sha: ${{ steps.resolve.outputs.sha }}
+      pr-number: ${{ steps.resolve.outputs.pr-number }}
+      ref: ${{ steps.resolve.outputs.ref }}
+      config-harvester-version: ${{ steps.resolve.outputs.config-harvester-version }}
+      config-rancher-version: ${{ steps.resolve.outputs.config-rancher-version }}
+      config-rancher-k3s-version: ${{ steps.resolve.outputs.config-rancher-k3s-version }}
+      config-chart-version: ${{ steps.resolve.outputs.config-rancher-ai-agent-chart-version }}
+    steps:
+      - name: Resolve and check the request
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PR_NUMBER_INPUT: ${{ inputs.pr-number }}
+          PR_SHA_INPUT: ${{ inputs.pr-sha }}
+          IMAGE_INPUT: ${{ inputs.image }}
+        run: |
+          set -euo pipefail
+          api() {
+            curl -sS --fail-with-body \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" "$@"
+          }
+          stop() {
+            echo "Not running the e2e: $1" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "proceed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+          # Only admin and write pass. The API reports maintain as write and
+          # triage as read, and any user gets read on a public repo.
+          has_write() {
+            local user="$1" perm
+            [[ "$user" =~ ^[A-Za-z0-9-]+(\[bot\])?$ ]] || return 1
+            perm=$(api "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/collaborators/$user/permission" |
+              jq -r '.permission // ""') || return 1
+            [[ "$perm" == admin || "$perm" == write ]]
+          }
+
+          echo "## E2E request" >> "$GITHUB_STEP_SUMMARY"
+          echo >> "$GITHUB_STEP_SUMMARY"
+          pr='' head_repo="$GITHUB_REPOSITORY" requested_by="$GITHUB_ACTOR"
+
+          if [[ "$EVENT_NAME" == workflow_run ]]; then
+            ev="$GITHUB_EVENT_PATH"
+            [[ "$(jq -r '.workflow_run.event' "$ev")" == pull_request ]] || stop "not a pull_request run"
+            sha=$(jq -r '.workflow_run.head_sha' "$ev")
+            branch=$(jq -r '.workflow_run.head_branch' "$ev")
+            head_repo=$(jq -r '.workflow_run.head_repository.full_name' "$ev")
+            owner=$(jq -r '.workflow_run.head_repository.owner.login' "$ev")
+            actor=$(jq -r '.workflow_run.actor.login' "$ev")
+            trigger=$(jq -r '.workflow_run.triggering_actor.login' "$ev")
+            [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || stop "invalid head SHA"
+            [[ "$owner" =~ ^[A-Za-z0-9-]+$ ]] || stop "invalid head owner"
+
+            # workflow_run.pull_requests is empty for fork PRs: look the PR
+            # up by head owner and branch, and match SHA and head repo.
+            matches=$(api -G "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/pulls" \
+              --data-urlencode state=open --data-urlencode "head=$owner:$branch" |
+              jq --arg sha "$sha" --arg repo "$head_repo" \
+                '[.[] | select(.head.sha == $sha and .head.repo.full_name == $repo)]')
+            [[ "$(jq length <<<"$matches")" == 1 ]] || stop "no single open PR matches the head SHA"
+            pr=$(jq -r '.[0].number' <<<"$matches")
+            base_ref=$(jq -r '.[0].base.ref' <<<"$matches")
+
+            labels=$(api "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/issues/$pr/labels" | jq -r '.[].name')
+            grep -Fxq -- "$LABEL" <<<"$labels" || stop "PR #$pr doesn't have the $LABEL label"
+
+            # workflow_run.actor sent the event (the labeler, or the pusher);
+            # workflow_run.triggering_actor approved or re-ran the request.
+            has_write "$actor" || stop "$actor (who added the label) needs admin or write"
+            if [[ "$trigger" != "$actor" ]]; then
+              has_write "$trigger" || stop "$trigger (who started the request) needs admin or write"
+            fi
+            requested_by="$actor"
+
+            # Each run needs a fresh label.
+            api -X DELETE "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/issues/$pr/labels/$LABEL" > /dev/null
+          else
+            default_ref="refs/heads/$DEFAULT_BRANCH"
+            if [[ "$GITHUB_REF" != "$default_ref" ]]; then
+              echo "::error::Dispatch this workflow on the default branch ($DEFAULT_BRANCH). To test another branch, open a PR."
+              exit 1
+            fi
+            if [[ -n "$IMAGE_INPUT" && ! "$IMAGE_INPUT" =~ ^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::image must be repo@sha256:<digest>"
+              exit 1
+            fi
+            if [[ -n "$PR_NUMBER_INPUT" || -n "$PR_SHA_INPUT" ]]; then
+              [[ "$PR_NUMBER_INPUT" =~ ^[1-9][0-9]*$ ]] || { echo "::error::pr-number must be a positive integer"; exit 1; }
+              [[ "$PR_SHA_INPUT" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::pr-sha must be 40 hex characters"; exit 1; }
+              pr="$PR_NUMBER_INPUT"
+              pull=$(api "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/pulls/$pr")
+              [[ "$(jq -r '.state' <<<"$pull")" == open ]] || { echo "::error::PR #$pr is not open"; exit 1; }
+              current=$(jq -r '.head.sha' <<<"$pull")
+              if [[ "$current" != "$PR_SHA_INPUT" ]]; then
+                echo "::error::PR #$pr head is $current, not the given pr-sha"
+                exit 1
+              fi
+              sha="$PR_SHA_INPUT"
+              head_repo=$(jq -r '.head.repo.full_name' <<<"$pull")
+              base_ref=$(jq -r '.base.ref' <<<"$pull")
+            else
+              sha="$GITHUB_SHA"
+            fi
+          fi
+
+          if [[ -n "$pr" ]]; then
+            ref="refs/pull/$pr/head"
+          else
+            ref="$sha"
+          fi
+
+          # Per-branch config: reviewed and merged content of the base
+          # branch, never the PR head. Values are checked again in e2e.
+          if [[ -n "$pr" ]]; then
+            [[ "$base_ref" =~ ^[A-Za-z0-9._/-]+$ && "$base_ref" != *..* ]] ||
+              { echo "::error::Unexpected base branch name"; exit 1; }
+            config_branch="$base_ref"
+            config_sha=$(api "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/git/ref/heads/$base_ref" |
+              jq -r '.object.sha')
+          else
+            config_branch="$DEFAULT_BRANCH"
+            config_sha="$GITHUB_SHA"
+          fi
+          [[ "$config_sha" =~ ^[0-9a-f]{40}$ ]] ||
+            { echo "::error::Can't resolve the $config_branch branch"; exit 1; }
+          config_json="$RUNNER_TEMP/branch-config.json"
+          config="$RUNNER_TEMP/branch-config.yaml"
+          code=$(curl -sS -o "$config_json" -w '%{http_code}' \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/$CONFIG_FILE?ref=$config_sha")
+          config_keys=(harvester-version rancher-version rancher-k3s-version rancher-ai-agent-chart-version)
+          if [[ "$code" == 200 ]]; then
+            jq -e '.type == "file"' "$config_json" > /dev/null ||
+              { echo "::error::$CONFIG_FILE is not a file"; exit 1; }
+            jq -r '.content' "$config_json" | base64 -d > "$config"
+            config_note="\`$CONFIG_FILE\` at $config_branch (\`${config_sha:0:12}\`)"
+            [[ "$(yq '. // {} | tag' "$config")" == '!!map' ]] ||
+              { echo "::error::$CONFIG_FILE must be a map"; exit 1; }
+            while IFS= read -r key; do
+              [[ "$key" =~ ^[a-z0-9-]+$ && " ${config_keys[*]} " == *" $key "* ]] ||
+                { echo "::error::$CONFIG_FILE: unknown key: ${key:0:64}"; exit 1; }
+            done < <(yq '. // {} | keys | .[]' "$config")
+            for key in "${config_keys[@]}"; do
+              value=$(KEY="$key" yq '.[strenv(KEY)] // ""' "$config")
+              [[ -z "$value" || ( "$(KEY="$key" yq '.[strenv(KEY)] | tag' "$config")" == '!!str' &&
+                "$value" =~ ^[A-Za-z0-9][A-Za-z0-9.+_-]{0,63}$ ) ]] ||
+                { echo "::error::$CONFIG_FILE: invalid $key (a quoted version string)"; exit 1; }
+              echo "config-$key=$value" >> "$GITHUB_OUTPUT"
+            done
+          elif [[ "$code" == 404 ]]; then
+            config_note="no \`$CONFIG_FILE\` at $config_branch (\`${config_sha:0:12}\`); pinned defaults"
+          else
+            echo "::error::Reading $CONFIG_FILE at $config_branch failed (HTTP $code)"
+            exit 1
+          fi
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          api -X POST "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/statuses/$sha" \
+            -d "$(jq -n --arg ctx "$STATUS_CONTEXT" --arg url "$run_url" \
+              '{state: "pending", context: $ctx, description: "building; e2e waits for approval", target_url: $url}')" > /dev/null
+
+          {
+            echo "Approvers: check that this is the commit you reviewed."
+            echo
+            echo '| Item | Value |'
+            echo '| --- | --- |'
+            echo "| PR | ${pr:+#$pr} |"
+            echo "| Head repo | $head_repo |"
+            echo "| Commit | \`$sha\` |"
+            echo "| Requested by | $requested_by |"
+            echo "| Config | $config_note |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "proceed=true"
+            echo "sha=$sha"
+            echo "pr-number=$pr"
+            echo "ref=$ref"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build image
+    needs: resolve
+    if: needs.resolve.outputs.proceed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # This job runs PR code. It holds no token permissions, no secrets and
+    # no cache, on a throwaway GitHub-hosted runner. It is not gated by the
+    # environment, so a run needs one approval only (for e2e); a maintainer
+    # label is enough to build.
+    permissions: {}
+    outputs:
+      image: ${{ steps.image.outputs.image }}
+    steps:
+      - name: Check out the commit under test
+        if: inputs.image == ''
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ needs.resolve.outputs.ref }}
+          persist-credentials: false
+          # checkout v7 refuses fork PR refs under workflow_run by default.
+          # Allowed here on purpose: this job holds nothing worth stealing.
+          allow-unsafe-pr-checkout: true # zizmor: ignore[unsafe-checkout]
+
+      - name: Check the commit
+        if: inputs.image == ''
+        env:
+          SHA: ${{ needs.resolve.outputs.sha }}
+        run: |
+          got=$(git rev-parse HEAD)
+          if [[ "$got" != "$SHA" ]]; then
+            echo "::error::The PR head moved to $got after the e2e request. Re-add the label to test it."
+            exit 1
+          fi
+
+      - name: Build and push
+        id: build
+        if: inputs.image == ''
+        env:
+          SHA: ${{ needs.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+          short="${SHA:0:7}"
+          repo="ttl.sh/hvst-mcp-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          docker buildx create --name e2e --driver docker-container --use > /dev/null
+          docker buildx build --platform linux/amd64 --file package/Dockerfile \
+            --build-arg VERSION="0.0.0-e2e-$short" --build-arg COMMIT="$short" \
+            --provenance=false --sbom=false \
+            -t "$repo:24h" --push --metadata-file "$RUNNER_TEMP/meta.json" .
+          digest=$(jq -r '."containerimage.digest"' "$RUNNER_TEMP/meta.json")
+          echo "image=$repo@$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Output the image
+        id: image
+        env:
+          IMAGE_INPUT: ${{ inputs.image }}
+          BUILT_IMAGE: ${{ steps.build.outputs.image }}
+        run: |
+          image="${IMAGE_INPUT:-$BUILT_IMAGE}"
+          if [[ ! "$image" =~ ^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Invalid image reference: $image"
+            exit 1
+          fi
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "Image: \`$image\`" >> "$GITHUB_STEP_SUMMARY"
+
+  e2e:
+    name: E2E on harvester-dev
+    needs: [resolve, build]
+    if: needs.resolve.outputs.proceed == 'true' && needs.build.result == 'success'
+    environment: e2e-self-hosted
+    runs-on: [self-hosted, mcp-e2e]
+    timeout-minutes: 360
+    permissions: {}
+    # One environment per host: serialize runs. GitHub keeps at most one
+    # pending run in the group and cancels older pending ones.
+    concurrency:
+      group: mcp-e2e
+      cancel-in-progress: false
+    # Fixed paths are recomputed in each step from $HOME, $RUNNER_TEMP and
+    # the run ID; computed values travel as step outputs. Nothing is
+    # written to $GITHUB_ENV.
+    env:
+      LIBVIRT_DEFAULT_URI: qemu:///system
+      SHA: ${{ needs.resolve.outputs.sha }}
+      PR_NUMBER: ${{ needs.resolve.outputs.pr-number }}
+      SRC_REF: ${{ needs.resolve.outputs.ref }}
+      IMAGE: ${{ needs.build.outputs.image }}
+      NAMESPACE: cattle-ai-agent-system
+    steps:
+      - name: Prepare
+        id: prepare
+        env:
+          HARVESTER_DEV_REF: ${{ inputs.harvester-dev-ref }}
+          OLLAMA_URL: ${{ secrets.OLLAMA_URL }}
+          OLLAMA_MODEL: ${{ vars.OLLAMA_MODEL }}
+          S3_BUCKET: ${{ vars.S3_BUCKET }}
+        run: |
+          set -euo pipefail
+          hd_dir="$HOME/harvester-dev-mcp-e2e"
+          results_dir="$RUNNER_TEMP/results"
+
+          # The runner empties $RUNNER_TEMP at the start and end of every
+          # job, so the PR content, values, .env and results never outlive it.
+          mkdir -m 0700 "$results_dir"
+          echo "results-dir=$results_dir" >> "$GITHUB_OUTPUT"
+          [[ -n "$S3_BUCKET" ]] ||
+            echo "::warning::S3_BUCKET is not set: the results are not uploaded and are deleted at the end of the job."
+
+          cfg="$hd_dir/config.yaml"
+          if [[ ! -f "$cfg" ]]; then
+            echo "::error::$cfg is missing; set up the dedicated harvester-dev clone (see the header of this workflow)"
+            exit 1
+          fi
+          [[ "$(yq '.rancher.enabled' "$cfg")" == true ]] ||
+            { echo "::error::.rancher.enabled must be true in $cfg"; exit 1; }
+          [[ "$(yq '.artifacts.proxy_enabled' "$cfg")" == true ]] ||
+            { echo "::error::.artifacts.proxy_enabled must be true in $cfg"; exit 1; }
+          [[ -n "$OLLAMA_URL" && -n "$OLLAMA_MODEL" ]] ||
+            { echo "::error::Set the OLLAMA_URL secret and the OLLAMA_MODEL variable in the e2e-self-hosted environment"; exit 1; }
+
+          ref="${HARVESTER_DEV_REF:-$DEFAULT_HARVESTER_DEV_REF}"
+          [[ "$ref" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::harvester-dev-ref must be a full commit SHA"; exit 1; }
+          cd "$hd_dir"
+          if ! git diff --quiet HEAD --; then
+            echo "::error::$hd_dir has local changes to tracked files"
+            exit 1
+          fi
+          git fetch -q origin "$ref"
+          git checkout -q --detach "$ref"
+
+          # An admin installs a host check for the CI bridge firewall rules.
+          check="$HOME/.config/mcp-e2e/firewall-check"
+          if [[ ! -x "$check" ]]; then
+            echo "::warning::No firewall check at $check; the VMs may reach host services."
+          elif ! "$check" > "$results_dir/firewall-check.log" 2>&1; then
+            echo "::warning::Firewall check failed; the VMs may reach host services."
+          fi
+
+      - name: Fetch and check PR content
+        run: |
+          set -euo pipefail
+          pr_dir="$RUNNER_TEMP/pr"
+          if [[ ! "$IMAGE" =~ ^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Invalid image reference"
+            exit 1
+          fi
+          # Git data only: fetch into an empty bare repo, never check out.
+          src="$RUNNER_TEMP/src.git"
+          git init -q --bare "$src"
+          git -C "$src" fetch -q --depth 1 --no-recurse-submodules \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$SRC_REF"
+          got=$(git -C "$src" rev-parse FETCH_HEAD)
+          if [[ "$got" != "$SHA" ]]; then
+            echo "::error::The PR head moved to $got after the e2e request. Re-add the label to test it."
+            exit 1
+          fi
+          paths=(charts/harvester-mcp-server aiagentconfig.yaml)
+          bad=$(git -C "$src" ls-tree -r "$SHA" -- "${paths[@]}" | awk '$1 != "100644" && $1 != "100755"')
+          if [[ -n "$bad" ]]; then
+            echo "::error::Only regular files are allowed in ${paths[*]}"
+            echo "$bad"
+            exit 1
+          fi
+          mkdir "$pr_dir"
+          git -C "$src" archive "$SHA" -- "${paths[@]}" | tar -x -C "$pr_dir"
+
+          chart="$pr_dir/charts/harvester-mcp-server"
+          [[ "$(yq '.name' "$chart/Chart.yaml")" == harvester-mcp-server ]] ||
+            { echo "::error::Chart.yaml name must be harvester-mcp-server"; exit 1; }
+          [[ "$(yq '.dependencies // [] | length' "$chart/Chart.yaml")" == 0 && ! -e "$chart/charts" ]] ||
+            { echo "::error::The chart must not have dependencies"; exit 1; }
+          [[ "$(yq ea '[.] | length' "$pr_dir/aiagentconfig.yaml")" == 1 &&
+             "$(yq '.kind' "$pr_dir/aiagentconfig.yaml")" == AIAgentConfig ]] ||
+            { echo "::error::aiagentconfig.yaml must be one AIAgentConfig document"; exit 1; }
+
+      - name: Resolve inputs
+        id: inputs
+        env:
+          VERSION_INPUT: ${{ inputs.harvester-version }}
+          NODE_COUNT_INPUT: ${{ inputs.node-count }}
+          RELEASE_SERVER_INPUT: ${{ inputs.release-server }}
+          RELEASE_PREFIX_INPUT: ${{ inputs.release-prefix }}
+          TESTS_REPO_INPUT: ${{ inputs.tests-repo }}
+          TESTS_REF_INPUT: ${{ inputs.tests-ref }}
+          CHART_VERSION_INPUT: ${{ inputs.rancher-ai-agent-chart-version }}
+          VERSION_FILE: ${{ needs.resolve.outputs.config-harvester-version }}
+          CHART_VERSION_FILE: ${{ needs.resolve.outputs.config-chart-version }}
+          RANCHER_VERSION_FILE: ${{ needs.resolve.outputs.config-rancher-version }}
+          RANCHER_K3S_VERSION_FILE: ${{ needs.resolve.outputs.config-rancher-k3s-version }}
+          AGENT_TAG_INPUT: ${{ inputs.rancher-ai-agent-tag }}
+          MCP_TAG_INPUT: ${{ inputs.rancher-ai-mcp-tag }}
+          RANCHER_VERSION_INPUT: ${{ inputs.rancher-version }}
+          RANCHER_K3S_VERSION_INPUT: ${{ inputs.rancher-k3s-version }}
+          RANCHER_CHANNEL_INPUT: ${{ inputs.rancher-channel }}
+          RANCHER_MIRRORS_INPUT: ${{ inputs.rancher-registry-mirrors }}
+          RANCHER_MIRRORS_VAR: ${{ vars.RANCHER_REGISTRY_MIRRORS }}
+        run: |
+          set -euo pipefail
+          # A dispatch input wins, then the base branch config file,
+          # then the pinned defaults.
+          version="${VERSION_INPUT:-${VERSION_FILE:-$DEFAULT_HARVESTER_VERSION}}"
+          node_count="${NODE_COUNT_INPUT:-$DEFAULT_NODE_COUNT}"
+          release_server="${RELEASE_SERVER_INPUT:-$DEFAULT_RELEASE_SERVER}"
+          release_prefix="${RELEASE_PREFIX_INPUT:-$DEFAULT_RELEASE_PREFIX}"
+          tests_repo="${TESTS_REPO_INPUT:-$DEFAULT_TESTS_REPO}"
+          tests_ref="${TESTS_REF_INPUT:-$DEFAULT_TESTS_REF}"
+          chart_version="${CHART_VERSION_INPUT:-$CHART_VERSION_FILE}"
+          fail() { echo "::error::$1"; exit 1; }
+          [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]] || fail "invalid harvester-version"
+          [[ "$node_count" =~ ^[1-9]$ ]] || fail "node-count must be 1-9"
+          [[ "$release_server" =~ ^https?://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~-]+)*/?$ ]] || fail "invalid release-server"
+          [[ "$release_prefix" =~ ^[a-z0-9][a-z0-9-]*$ ]] || fail "invalid release-prefix"
+          [[ "$tests_repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || fail "invalid tests-repo"
+          [[ "$tests_ref" =~ ^[0-9a-f]{40}$ ]] || fail "tests-ref must be a full commit SHA"
+          [[ "$chart_version" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]] ||
+            fail "no valid AI agent chart version: set rancher-ai-agent-chart-version in $CONFIG_FILE on the base branch, or the dispatch input"
+          for tag in "$AGENT_TAG_INPUT" "$MCP_TAG_INPUT"; do
+            [[ -z "$tag" || "$tag" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]] || fail "invalid image tag"
+          done
+          rancher_version="${RANCHER_VERSION_INPUT:-${RANCHER_VERSION_FILE:-$DEFAULT_RANCHER_VERSION}}"
+          rancher_k3s_version="${RANCHER_K3S_VERSION_INPUT:-${RANCHER_K3S_VERSION_FILE:-$DEFAULT_RANCHER_K3S_VERSION}}"
+          [[ "$rancher_version" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]] || fail "invalid rancher-version"
+          [[ "$rancher_k3s_version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?\+k3s[0-9]+$ ]] || fail "invalid rancher-k3s-version"
+          rancher_channel="${RANCHER_CHANNEL_INPUT:-$DEFAULT_RANCHER_CHANNEL}"
+          [[ "$rancher_channel" =~ ^(community|prime)$ ]] || fail "rancher-channel must be community or prime"
+          # "registry=endpoint,..." to harvester-dev's list of
+          # {registry, endpoint}, as JSON.
+          mirrors="${RANCHER_MIRRORS_INPUT:-$RANCHER_MIRRORS_VAR}"
+          [[ "$mirrors" != none ]] || mirrors=""
+          mirrors_json='[]'
+          IFS=',' read -ra pairs <<<"$mirrors"
+          for pair in "${pairs[@]}"; do
+            pair="${pair//[[:space:]]/}"
+            [[ -n "$pair" ]] || continue
+            reg="${pair%%=*}" ep="${pair#*=}"
+            [[ "$pair" == *=* && "$reg" =~ ^[a-z0-9.-]+(:[0-9]+)?$ &&
+              "$ep" =~ ^https?://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~-]+)*/?$ ]] ||
+              fail "invalid rancher-registry-mirrors entry: $pair"
+            mirrors_json=$(jq -c --arg r "$reg" --arg e "$ep" '. + [{registry: $r, endpoint: $e}]' <<<"$mirrors_json")
+          done
+          {
+            echo "version=$version"
+            echo "node-count=$node_count"
+            echo "release-server=$release_server"
+            echo "release-prefix=$release_prefix"
+            echo "tests-repo=$tests_repo"
+            echo "tests-ref=$tests_ref"
+            echo "chart-version=$chart_version"
+            echo "agent-tag=$AGENT_TAG_INPUT"
+            echo "mcp-tag=$MCP_TAG_INPUT"
+            echo "rancher-version=$rancher_version"
+            echo "rancher-k3s-version=$rancher_k3s_version"
+            echo "rancher-channel=$rancher_channel"
+            echo "rancher-mirrors=$mirrors_json"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Restore Harvester from the golden image
+        id: golden
+        env:
+          VERSION: ${{ steps.inputs.outputs.version }}
+          NODE_COUNT: ${{ steps.inputs.outputs.node-count }}
+          RELEASE_SERVER: ${{ steps.inputs.outputs.release-server }}
+          RELEASE_PREFIX: ${{ steps.inputs.outputs.release-prefix }}
+        run: |
+          set -euo pipefail
+          cd "$HOME/harvester-dev-mcp-e2e"
+          # Creates the golden image first if it's missing, before any PR
+          # content is deployed, then restores it. This also recreates the
+          # Rancher VM.
+          result="$RUNNER_TEMP/golden.out"
+          task golden-release-up -- \
+            --release-server "$RELEASE_SERVER" --release-prefix "$RELEASE_PREFIX" \
+            --proxy --node-count "$NODE_COUNT" --result-file "$result" "$VERSION"
+          name=$(sed -n 's/^name=//p' "$result")
+          created=$(sed -n 's/^created=//p' "$result")
+          [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "$created" =~ ^(true|false)$ ]] ||
+            { echo "::error::Unexpected golden result file"; exit 1; }
+          {
+            echo "name=$name"
+            echo "created=$created"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Provision Rancher
+        id: rancher
+        env:
+          RANCHER_VERSION: ${{ steps.inputs.outputs.rancher-version }}
+          RANCHER_K3S_VERSION: ${{ steps.inputs.outputs.rancher-k3s-version }}
+          RANCHER_MIRRORS: ${{ steps.inputs.outputs.rancher-mirrors }}
+          RANCHER_CHANNEL: ${{ steps.inputs.outputs.rancher-channel }}
+          # The Prime chart repo. A secret so the logs mask it.
+          RANCHER_PRIME_REPO: ${{ secrets.RANCHER_PRIME_REPO }}
+        run: |
+          set -euo pipefail
+          cd "$HOME/harvester-dev-mcp-e2e"
+          if [[ "$RANCHER_CHANNEL" == prime ]]; then
+            [[ -n "$RANCHER_PRIME_REPO" ]] ||
+              { echo "::error::rancher-channel prime needs the RANCHER_PRIME_REPO secret"; exit 1; }
+            repo="$RANCHER_PRIME_REPO"
+          else
+            repo="$DEFAULT_RANCHER_REPO"
+          fi
+          # harvester-dev writes it into a shell env file on the Rancher VM.
+          [[ "$repo" =~ ^https?://[A-Za-z0-9.:@%_~/+-]+$ ]] ||
+            { echo "::error::invalid Rancher chart repo ($RANCHER_CHANNEL channel)"; exit 1; }
+          # Set all four every run, so one run's values never leak into the
+          # next.
+          REPO="$repo" yq -i '
+            .rancher.version = strenv(RANCHER_VERSION) |
+            .rancher.k3s_version = strenv(RANCHER_K3S_VERSION) |
+            .rancher.repo = strenv(REPO) |
+            .rancher.registry_mirrors = (strenv(RANCHER_MIRRORS) | from_json)' config.yaml
+          task op:admin-enable-egress
+          task op:rancher-up
+          test -s state/rancher_bootstrap_kubeconfig
+
+      - name: Install the AI agent chart
+        env:
+          AI_AGENT_CHART: ${{ secrets.AI_AGENT_CHART }}
+          AI_AGENT_CHART_USERNAME: ${{ secrets.AI_AGENT_CHART_USERNAME }}
+          AI_AGENT_CHART_PASSWORD: ${{ secrets.AI_AGENT_CHART_PASSWORD }}
+          CHART_VERSION: ${{ steps.inputs.outputs.chart-version }}
+          AGENT_TAG: ${{ steps.inputs.outputs.agent-tag }}
+          MCP_TAG: ${{ steps.inputs.outputs.mcp-tag }}
+          OLLAMA_URL: ${{ secrets.OLLAMA_URL }}
+          OLLAMA_MODEL: ${{ vars.OLLAMA_MODEL }}
+        run: |
+          set -euo pipefail
+          export KUBECONFIG="$HOME/harvester-dev-mcp-e2e/state/rancher_bootstrap_kubeconfig"
+          results_dir="$RUNNER_TEMP/results"
+          [[ -n "$AI_AGENT_CHART" ]] || { echo "::error::Set the AI_AGENT_CHART secret"; exit 1; }
+
+          values="$RUNNER_TEMP/agent-values.yaml"
+          ( umask 077
+            yq -n '.activeLlm = "ollama" | .ollamaUrl = strenv(OLLAMA_URL) |
+              .ollamaLlmModel = strenv(OLLAMA_MODEL) | .insecureSkipTls = true' > "$values" )
+          [[ -z "$AGENT_TAG" ]] || yq -i '.aiAgent.image.tag = strenv(AGENT_TAG)' "$values"
+          [[ -z "$MCP_TAG" ]] || yq -i '.mcp.image.tag = strenv(MCP_TAG)' "$values"
+
+          # AI_AGENT_CHART is "oci://..." or "<repo URL> <chart name>".
+          export HELM_REGISTRY_CONFIG="$RUNNER_TEMP/helm-registry.json"
+          args=()
+          if [[ "$AI_AGENT_CHART" == oci://* ]]; then
+            chart="$AI_AGENT_CHART"
+            if [[ -n "$AI_AGENT_CHART_USERNAME" ]]; then
+              host="${AI_AGENT_CHART#oci://}"
+              host="${host%%/*}"
+              printf '%s' "$AI_AGENT_CHART_PASSWORD" | helm registry login "$host" \
+                --username "$AI_AGENT_CHART_USERNAME" --password-stdin > /dev/null 2>&1 ||
+                { echo "::error::Chart registry login failed"; exit 1; }
+            fi
+          else
+            read -r repo_url chart <<<"$AI_AGENT_CHART"
+            args+=(--repo "$repo_url")
+            if [[ -n "$AI_AGENT_CHART_USERNAME" ]]; then
+              args+=(--username "$AI_AGENT_CHART_USERNAME" --password "$AI_AGENT_CHART_PASSWORD")
+            fi
+          fi
+          # helm output can include the chart address: keep it out of the
+          # job log, and redact it from the file, which may be uploaded.
+          log="$results_dir/helm-rancher-ai-agent.log"
+          rc=0
+          helm install rancher-ai-agent "$chart" "${args[@]}" \
+            --version "$CHART_VERSION" \
+            --namespace "$NAMESPACE" --create-namespace \
+            -f "$values" --wait --timeout 10m > "$log" 2>&1 || rc=$?
+          if [[ "$AI_AGENT_CHART" == oci://* ]]; then
+            ref="${AI_AGENT_CHART#oci://}"
+          else
+            ref="$repo_url"
+            ref="${ref#*://}"
+          fi
+          host="${ref%%/*}"
+          content=$(<"$log")
+          # Longest first, so a shorter match doesn't split a longer one.
+          for s in "$AI_AGENT_CHART" "$ref" "$host" "$AI_AGENT_CHART_USERNAME" "$AI_AGENT_CHART_PASSWORD"; do
+            [[ -z "$s" ]] || content="${content//"$s"/[redacted]}"
+          done
+          printf '%s\n' "$content" > "$log"
+          if (( rc != 0 )); then
+            echo "::error::Installing the AI agent chart failed; see helm-rancher-ai-agent.log in the results"
+            exit 1
+          fi
+
+      - name: Install harvester-mcp-server and the agent config
+        run: |
+          set -euo pipefail
+          export KUBECONFIG="$HOME/harvester-dev-mcp-e2e/state/rancher_bootstrap_kubeconfig"
+          pr_dir="$RUNNER_TEMP/pr"
+          values="$RUNNER_TEMP/mcp-values.yaml"
+          # The chart renders repository:tag; "24h@sha256:..." makes the
+          # digest win, so the PR chart needs no change.
+          REPO="${IMAGE%@*}" TAG="24h@${IMAGE#*@}" yq -n '
+            .mcp.image.repository = strenv(REPO) |
+            .mcp.image.tag = strenv(TAG) |
+            .mcp.image.pullPolicy = "Always" |
+            .insecureSkipTls = true' > "$values"
+          helm install harvester-mcp-server "$pr_dir/charts/harvester-mcp-server" \
+            --namespace "$NAMESPACE" -f "$values" --wait --timeout 10m
+          kubectl apply -f "$pr_dir/aiagentconfig.yaml"
+          kubectl -n "$NAMESPACE" rollout restart deployment/rancher-ai-agent
+          for d in rancher-ai-agent rancher-mcp-server harvester-mcp-server; do
+            kubectl -n "$NAMESPACE" rollout status "deployment/$d" --timeout 10m
+          done
+
+      - name: Run the robot suite
+        id: robot
+        env:
+          TESTS_REPO: ${{ steps.inputs.outputs.tests-repo }}
+          TESTS_REF: ${{ steps.inputs.outputs.tests-ref }}
+          OLLAMA_URL: ${{ secrets.OLLAMA_URL }}
+          OLLAMA_MODEL: ${{ vars.OLLAMA_MODEL }}
+        run: |
+          set -euo pipefail
+          hd_dir="$HOME/harvester-dev-mcp-e2e"
+          results_dir="$RUNNER_TEMP/results"
+          tests="$RUNNER_TEMP/tests"
+          git init -q "$tests"
+          git -C "$tests" fetch -q --depth 1 "$GITHUB_SERVER_URL/$TESTS_REPO" "$TESTS_REF"
+          git -C "$tests" checkout -q --detach FETCH_HEAD
+          echo "tests-commit=$(git -C "$tests" rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+          cfg="$hd_dir/config.yaml"
+          artifact_url=$(yq '.artifact_server_url // "http://10.0.10.1:8787"' "$cfg")
+          ubuntu="noble-server-cloudimg-amd64.img"
+          env_file="$RUNNER_TEMP/robot.env"
+          ( umask 077
+            {
+              echo 'HARVESTER_OPERATION_STRATEGY="crd"'
+              printf 'HARVESTER_ENDPOINT="https://%s"\n' "$(yq '.vip' "$cfg")"
+              echo 'HARVESTER_USERNAME="admin"'
+              printf 'HARVESTER_PASSWORD="%s"\n' "$(yq '.harvester.admin_password' "$cfg")"
+              printf 'RANCHER_ENDPOINT="https://%s"\n' "$(yq '.rancher.hostname' "$cfg")"
+              echo 'RANCHER_USERNAME="admin"'
+              printf 'RANCHER_PASSWORD="%s"\n' "$(yq '.rancher.admin_password' "$cfg")"
+              printf 'OLLAMA_URL="%s"\n' "$OLLAMA_URL"
+              printf 'OLLAMA_MODEL="%s"\n' "$OLLAMA_MODEL"
+              # Serve the test image from the artifact server when it's cached.
+              if [[ -f "$hd_dir/artifacts/images/$ubuntu" ]]; then
+                printf 'UBUNTU_IMAGE_URL="%s"\n' "$artifact_url/images/$ubuntu"
+              fi
+            } > "$env_file" )
+          if grep -qvE '^[A-Z_]+="[^"$`\\]*"$' "$env_file"; then
+            echo "::error::A config value contains characters that can't go into the robot .env file"
+            exit 1
+          fi
+
+          # Robot output can include LLM answers and cluster data: keep the
+          # console log on the host, not in the public job log.
+          cd "$tests/harvester_robot_tests"
+          rc=0
+          CI=true ./docker-run.sh --env "$env_file" --kubeconfig "$hd_dir/kubeconfig" \
+            --output "$results_dir/robot" -- \
+            -f tests/regression/rancher_ai/test_rancher_ai.robot \
+            > "$results_dir/robot-console.log" 2>&1 || rc=$?
+          echo "Robot exit code: $rc"
+          exit "$rc"
+
+      - name: Collect results
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+          VERSION: ${{ steps.inputs.outputs.version }}
+          CHART_VERSION: ${{ steps.inputs.outputs.chart-version }}
+          TESTS_REPO: ${{ steps.inputs.outputs.tests-repo }}
+          TESTS_COMMIT: ${{ steps.robot.outputs.tests-commit }}
+          GOLDEN_NAME: ${{ steps.golden.outputs.name }}
+          GOLDEN_CREATED: ${{ steps.golden.outputs.created }}
+          GOLDEN_OUTCOME: ${{ steps.golden.outcome }}
+          RANCHER_OUTCOME: ${{ steps.rancher.outcome }}
+          RANCHER_VERSION: ${{ steps.inputs.outputs.rancher-version }}
+          RANCHER_K3S_VERSION: ${{ steps.inputs.outputs.rancher-k3s-version }}
+          RANCHER_CHANNEL: ${{ steps.inputs.outputs.rancher-channel }}
+          OLLAMA_MODEL: ${{ vars.OLLAMA_MODEL }}
+        run: |
+          set -uo pipefail
+          hd_dir="$HOME/harvester-dev-mcp-e2e"
+          results_dir="$RUNNER_TEMP/results"
+          [[ -d "$results_dir" ]] || exit 0
+          # Only look at clusters this run set up: an early failure leaves
+          # the previous run's state (and kubeconfig) in place.
+          ran() { [[ "$1" == success || "$1" == failure ]]; }
+          export KUBECONFIG="$hd_dir/state/rancher_bootstrap_kubeconfig"
+          if ran "$RANCHER_OUTCOME" && [[ -f "$KUBECONFIG" ]]; then
+            timeout 2m helm list -A > "$results_dir/helm-list.txt" 2>&1
+            for d in rancher-ai-agent rancher-mcp-server harvester-mcp-server; do
+              kubectl --request-timeout 60s -n "$NAMESPACE" describe "deployment/$d" \
+                > "$results_dir/describe-$d.txt" 2>&1
+              kubectl --request-timeout 120s -n "$NAMESPACE" logs "deployment/$d" \
+                --all-containers --tail 5000 > "$results_dir/logs-$d.txt" 2>&1
+            done
+          fi
+          if [[ "$JOB_STATUS" != success ]] && ran "$GOLDEN_OUTCOME"; then
+            (cd "$hd_dir" && timeout 30m task op:debug-support-bundle -- "$results_dir/diagnostics") \
+              > "$results_dir/support-bundle.log" 2>&1
+          fi
+
+          counts='-' failed=''
+          xml="$results_dir/robot/output.xml"
+          if [[ -f "$xml" ]]; then
+            counts=$(python3 -I -c 'import sys, xml.etree.ElementTree as E
+          s = E.parse(sys.argv[1]).find("statistics/total/stat")
+          print(s.get("pass"), "passed,", s.get("fail"), "failed,", s.get("skip", "0"), "skipped")' "$xml")
+            failed=$(python3 -I -c 'import sys, xml.etree.ElementTree as E
+          for t in E.parse(sys.argv[1]).iter("test"):
+              st = t.find("status")
+              if st is not None and st.get("status") == "FAIL":
+                  print(t.get("name"))' "$xml")
+          fi
+          golden='-'
+          if [[ -n "$GOLDEN_NAME" ]]; then
+            golden="$GOLDEN_NAME ($([[ "$GOLDEN_CREATED" == true ]] && echo created || echo reused))"
+          fi
+          {
+            echo "## E2E Rancher AI: $JOB_STATUS"
+            echo
+            echo '| Item | Value |'
+            echo '| --- | --- |'
+            echo "| Commit | \`$SHA\` |"
+            echo "| PR | ${PR_NUMBER:+#$PR_NUMBER} |"
+            echo "| Image | \`$IMAGE\` |"
+            echo "| Golden image | $golden |"
+            echo "| Harvester | ${VERSION:--} |"
+            echo "| Rancher | ${RANCHER_VERSION:--} (k3s ${RANCHER_K3S_VERSION:--}, ${RANCHER_CHANNEL:--} channel) |"
+            echo "| AI agent chart | ${CHART_VERSION:--} |"
+            echo "| Model | ${OLLAMA_MODEL:--} |"
+            echo "| Tests | ${TESTS_REPO:--}@${TESTS_COMMIT:--} |"
+            echo "| Results | $counts |"
+            if [[ -n "$failed" ]]; then
+              echo
+              echo '### Failed tests'
+              echo
+              while IFS= read -r name; do echo "- $name"; done <<<"$failed"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload results to S3
+        # A storage outage must not hide the test result.
+        if: always() && vars.S3_BUCKET != '' && steps.prepare.outputs.results-dir != ''
+        continue-on-error: true
+        # $/ loads the action from this workflow's own commit (the default
+        # branch), never from the PR, with no checkout. Runner >= 2.336.0.
+        uses: $/.github/actions/upload-results-s3
+        with:
+          source: ${{ steps.prepare.outputs.results-dir }}
+          prefix: harvester-mcp-server/e2e-rancher-ai
+          endpoint: ${{ secrets.S3_ENDPOINT }}
+          bucket: ${{ vars.S3_BUCKET }}
+          region: ${{ vars.S3_REGION }}
+          access-key: ${{ secrets.S3_ACCESS_KEY }}
+          secret-key: ${{ secrets.S3_SECRET_KEY }}
+          browse-url: ${{ vars.S3_BROWSE_URL }}
+          label: E2E results
+          browse-path: robot/
+          links: |
+            Report: robot/report.html
+            Log: robot/log.html
+
+  status:
+    name: Report status
+    needs: [resolve, build, e2e]
+    if: always() && needs.resolve.outputs.proceed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      statuses: write
+      pull-requests: read
+    steps:
+      - name: Set the commit status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+          PR_NUMBER: ${{ needs.resolve.outputs.pr-number }}
+          BUILD: ${{ needs.build.result }}
+          E2E: ${{ needs.e2e.result }}
+        run: |
+          set -euo pipefail
+          api() {
+            curl -sS --fail-with-body \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" "$@"
+          }
+          set_status() {
+            api -X POST "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/statuses/$1" \
+              -d "$(jq -n --arg s "$2" --arg d "$3" --arg ctx "$STATUS_CONTEXT" --arg url "$run_url" \
+                '{state: $s, context: $ctx, description: $d, target_url: $url}')" > /dev/null
+          }
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          if [[ "$E2E" == success ]]; then
+            state=success
+          elif [[ "$E2E" == failure || "$BUILD" == failure ]]; then
+            state=failure
+          else
+            state=error
+          fi
+          set_status "$SHA" "$state" "build=$BUILD e2e=$E2E"
+          echo "Status $state on \`$SHA\` (build=$BUILD, e2e=$E2E)" >> "$GITHUB_STEP_SUMMARY"
+
+          # The PR page shows the current head only: flag a moved head there.
+          if [[ -n "$PR_NUMBER" ]]; then
+            head=$(api "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" | jq -r '.head.sha')
+            if [[ "$head" =~ ^[0-9a-f]{40}$ && "$head" != "$SHA" ]]; then
+              set_status "$head" failure "head changed after the e2e request; re-add the label"
+              echo "The PR head moved to \`$head\`; marked it failed." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
