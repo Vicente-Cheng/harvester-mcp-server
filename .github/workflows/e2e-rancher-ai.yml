@@ -158,8 +158,9 @@ env:
   CONFIG_FILE: .github/e2e-config/rancher-ai.yaml
   # Pinned defaults, used when neither an input nor the config file
   # sets a value. The chart version has no default.
-  # TODO: bump to a harvester-dev commit that has the golden release task.
-  DEFAULT_HARVESTER_DEV_REF: 66981a463e6f34521c60e235b16b45d5a29509c6
+  # TODO: harvester-dev is pinned to the unmerged golden-release-up
+  # branch (task golden-release-up); bump once it lands upstream.
+  DEFAULT_HARVESTER_DEV_REF: 0a42e040ff1cbc07ac3823db3c1338721ce31e18
   DEFAULT_TESTS_REPO: harvester/tests
   DEFAULT_TESTS_REF: e5aae54789d56490cafc2eea071021668b2d8b79
   DEFAULT_HARVESTER_VERSION: v1.9.1
